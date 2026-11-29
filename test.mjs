@@ -175,7 +175,7 @@ test("turn needs a Telegram reply to the active bot message and keeps 15 seconds
   assert.equal(g.deadline, f.now() + 15000);
   assert.ok(Number.isSafeInteger(g.turnMessageId));
   assert.match(f.last().text, /دور/);
-  assert.match(f.last().text, /اكتب كلمة تبدأ بحرف: <b>ب<\/b>/);
+  assert.match(f.last().text, /اكتب كلمة تبدأ ب: <b>ب<\/b>/);
 });
 
 test("the same turn message changes from 15 to 10 to 5 seconds", async t => {

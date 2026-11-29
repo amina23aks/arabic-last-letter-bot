@@ -205,7 +205,7 @@ export class WordGame {
   turnMessage(game, seconds = 15) {
     const player = game.players[game.turnIndex];
     const instruction = game.requiredLetter
-      ? `اكتب كلمة تبدأ بحرف: <b>${escapeHtml(game.requiredLetter)}</b>`
+      ? `اكتب كلمة تبدأ ب: <b>${escapeHtml(game.requiredLetter)}</b>`
       : "يمكنك اختيار أي كلمة عربية صالحة.";
     return `دور ${escapeHtml(player.name)}!\n\n${instruction}\n\n⏳ الوقت المتبقي: ${seconds} ثانية\n\nالفرص: ${lifeIcons(player.lives)} (${player.lives}/${MAX_LIVES})`;
   }

@@ -1,6 +1,7 @@
-name = "arabic-last-letter-game"
+name = "arabic-last-letter-bot"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
 [durable_objects]
@@ -11,3 +12,7 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WordGame"]
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "d75975141acc4476a4a2a61199904802"

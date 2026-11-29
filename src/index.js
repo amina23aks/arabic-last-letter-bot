@@ -1,17 +1,11 @@
-import { adjustScore, isOwner, pointsAdminMenu, routePointsAdmin } from "./manage-points.js";
-import { privatePointsMessage, rememberLeaderboardGroup, rememberScoreGroup } from "./private-scores.js";
 import { help, parseCommand, welcome } from "./commands.js";
 import { telegram, telegramErrorDetails } from "./telegram.js";
 
 const REGISTRATION_MS = 120_000;
 const TURN_MS = 15_000;
 const MAX_LIVES = 3;
-const MAX_PLAYERS = 30;
+const MAX_PLAYERS = 50;
 const MAX_WORD_LENGTH = 24;
-const WIN_POINTS = 10;
-const MAX_RECENT_REWARDS = 1000;
-const SCORE_COMMANDS = new Set(["addpoints", "removepoints", "setpoints", "resetpoints"]);
-const SCORE_COMMANDS_DISABLED = "تعديل النقاط معطّل حاليًا.";
 const escapeHtml = text => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 const newGame = () => ({
@@ -24,7 +18,7 @@ const newGame = () => ({
   deadline: null,
   recentUpdates: [],
   roundId: null,
-  pendingReward: null,
+  turnMessageId: null,
 });
 
 function display(user) {
@@ -70,7 +64,7 @@ function scoreboard(game) {
 }
 
 function lobbyMessage(game) {
-  const names = game.players.map((player, index) => `${index + 1}. ${player.name}`).join("\n");
+  const names = game.players.map((player, index) => `${index + 1}. ${player.name.slice(0, 40)}`).join("\n");
   return `فُتح التسجيل للعبة آخر حرف لمدة 120 ثانية.\n\nعدد المسجلين: ${game.players.length}\n\n${names}\n\nيمكن لصاحب الجولة أو مشرف المجموعة البدء بعد تسجيل لاعبين على الأقل.`;
 }
 
@@ -104,18 +98,6 @@ export default {
     if (request.method === "GET" && url.pathname === "/") {
       return new Response("Arabic last-letter game bot is running ✅");
     }
-    // Optional read-only integration API; disabled until SCORE_API_KEY is configured.
-    if (request.method === "GET" && ["/api/scores", "/api/rewards"].includes(url.pathname)) {
-      if (!env.SCORE_API_KEY || request.headers.get("Authorization") !== `Bearer ${env.SCORE_API_KEY}`) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-      const chatId = url.searchParams.get("chat_id");
-      if (!/^-?\d+$/.test(chatId || "")) return new Response("Invalid chat_id", { status: 400 });
-      const id = env.GAMES.idFromName(chatId);
-      const object = env.GAMES.get(id);
-      return object.fetch(`https://game.internal${url.pathname}`);
-    }
-
     if (request.method !== "POST" || url.pathname !== "/webhook" ||
       !env.WEBHOOK_SECRET || !env.BOT_TOKEN ||
       request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
@@ -127,28 +109,11 @@ export default {
       const msg = update.message;
       const callback = update.callback_query;
       const chat = msg?.chat || callback?.message?.chat;
-      if (callback?.data?.startsWith("mp:")) return await routePointsAdmin(env, update);
       if (chat?.type === "private" && msg?.text && !msg.from?.is_bot) {
         const command = parseCommand(msg.text.trim());
-        if (!command && /^\d+$/.test(msg.text.trim()) && isOwner(env, msg.from, chat)) {
-          return await routePointsAdmin(env, update);
-        }
         if (!command?.addressedHere) return new Response("OK");
-        if (command.name === "managepoints") return await routePointsAdmin(env, update);
-        const userId = msg.from?.id;
-        if (command.name === "mytelegramid" && Number.isSafeInteger(userId) && userId > 0 && userId === chat.id) {
-          await telegram(env.BOT_TOKEN, "sendMessage", { chat_id: chat.id, text: `Telegram ID: ${userId}` });
-          return new Response("OK");
-        }
-        const replies = {
-          start: welcome,
-          help,
-          rules: help,
-        };
-        const scoreRequest = ["mypoints", "points"].includes(command.name);
-        const message = scoreRequest && Number.isSafeInteger(userId) && userId > 0 && userId === chat.id
-          ? await privatePointsMessage(env, msg.from)
-          : Object.hasOwn(replies, command.name) && replies[command.name];
+        const message = command.name === "start" ? welcome :
+          ["help", "rules"].includes(command.name) ? help : null;
         if (message) await telegram(env.BOT_TOKEN, "sendMessage", { chat_id: chat.id, text: message });
         return new Response("OK");
       } else if (!chat || !["group", "supergroup"].includes(chat.type)) {
@@ -198,53 +163,35 @@ export class WordGame {
     return member?.status === "administrator" || member?.status === "creator";
   }
 
-  // Persist game state and points in one transaction. A round can be awarded only once,
-  // including after a retried webhook/alarm or process restart.
+  // Only persist game state and alarms. Historical scores/reward events remain
+  // in the same Durable Object, unmodified, for a future opt-in integration.
   async save(game) {
-    const pendingAward = game.pendingReward;
-    await this.ctx.storage.transaction(async (txn) => {
-      const scores = (await txn.get("scores")) || {};
-      let dirty = false;
-      // Every participant has a durable personal balance, initially 0.
-      for (const player of game.players || []) {
-        const key = String(player.id); // Telegram numeric ID, NOT mutable @username.
-        if (!scores[key]) {
-          scores[key] = { user_id: player.id, name: player.name, points: 0, wins: 0 };
-          dirty = true;
-        } else if (scores[key].name !== player.name) {
-          scores[key].name = player.name;
-          dirty = true;
-        }
-      }
-      if (pendingAward) {
-        const award = pendingAward;
-        const awardKey = `award:${award.event_id}`;
-        if (!(await txn.get(awardKey))) {
-          const key = String(award.user_id);
-          if (!scores[key]) scores[key] = {
-            user_id: award.user_id, name: award.name, points: 0, wins: 0,
-          };
-          scores[key].points += award.points;
-          scores[key].wins += 1;
-          scores[key].name = award.name;
-          dirty = true;
-          const events = (await txn.get("rewardEvents")) || [];
-          events.push(award);
-          await txn.put("rewardEvents", events.slice(-MAX_RECENT_REWARDS));
-          await txn.put(awardKey, true);
-        }
-      }
-      if (dirty) await txn.put("scores", scores);
-      await txn.put("game", { ...game, pendingReward: null });
-      if (game.phase !== "idle" && game.deadline != null) await txn.setAlarm(game.deadline);
-      else await txn.deleteAlarm();
-    });
-    game.pendingReward = null;
+    await this.ctx.storage.put("game", game);
+    await this.scheduleAlarm(game);
   }
 
-  async notify(chatId, texts) {
+  // Alarm-driven 10s and 5s updates, then the original 15-second timeout.
+  async scheduleAlarm(game) {
+    if (game.phase === "idle" || game.deadline == null) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const now = Date.now();
+    const times = game.phase === "playing"
+      ? [game.deadline - 10_000, game.deadline - 5_000, game.deadline]
+      : [game.deadline];
+    await this.ctx.storage.setAlarm(times.find(time => time > now) ?? game.deadline);
+  }
+
+  // Save the Telegram message ID for this turn. Words count ONLY if sent
+  // by replying to that message, including after countdown edits.
+  async notify(chatId, texts, game) {
     for (const text of texts) {
-      await this.tryTelegram("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+      const result = await this.tryTelegram("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+      if (game?.phase === "playing" && text === this.turnMessage(game) && Number.isSafeInteger(result?.message_id)) {
+        game.turnMessageId = result.message_id;
+        await this.ctx.storage.put("game", game);
+      }
     }
   }
 
@@ -255,12 +202,12 @@ export class WordGame {
     });
   }
 
-  turnMessage(game) {
+  turnMessage(game, seconds = 15) {
     const player = game.players[game.turnIndex];
     const instruction = game.requiredLetter
-      ? `اكتب كلمة تبدأ بحرف: <b>${escapeHtml(game.requiredLetter)}</b>`
+      ? `اكتب كلمة تبدأ ب: <b>${escapeHtml(game.requiredLetter)}</b>`
       : "يمكنك اختيار أي كلمة عربية صالحة.";
-    return `دور ${escapeHtml(player.name)}!\n\n${instruction}\n\n⏳ الوقت المتبقي: 15 ثانية\n\nالفرص: ${lifeIcons(player.lives)} (${player.lives}/${MAX_LIVES})`;
+    return `دور ${escapeHtml(player.name)}!\n\n${instruction}\n\n⏳ الوقت المتبقي: ${seconds} ثانية\n\nالفرص: ${lifeIcons(player.lives)} (${player.lives}/${MAX_LIVES})`;
   }
 
   startRound(game, texts, now) {
@@ -270,7 +217,8 @@ export class WordGame {
     game.requiredLetter = null;
     game.used = [];
     game.deadline = now + TURN_MS;
-    texts.push(`بدأت الجولة! التسجيل مغلق.\n\nترتيب اللعب:\n\n${scoreboard(game)}\n\nلكل لاعب 3 فرص.`);
+    game.turnMessageId = null;
+    texts.push(`بدأت الجولة!\n\nترتيب اللعب:\n\n${scoreboard(game)}\n\nلكل لاعب 3 فرص.`);
     texts.push(this.turnMessage(game));
   }
 
@@ -287,28 +235,17 @@ export class WordGame {
     if (alive.length <= 1) {
       const winnerPlayer = alive.length === 1 ? game.players[alive[0]] : null;
       const winner = winnerPlayer?.name ?? "لا أحد";
-      if (winnerPlayer) {
-        if (!game.roundId) game.roundId = crypto.randomUUID();
-        game.pendingReward = {
-          event_id: `${game.chatId}:${game.roundId}`,
-          source: "EndToStartBot",
-          chat_id: game.chatId,
-          round_id: game.roundId,
-          user_id: winnerPlayer.id,
-          name: winnerPlayer.name,
-          points: WIN_POINTS,
-          created_at: new Date(now).toISOString(),
-        };
-      }
-      const reward = winnerPlayer ? `\n\n🎁 +${WIN_POINTS} نقاط للفائز` : "";
-      texts.push(`🏁 انتهت الجولة!\n\n🏆 الفائز: ${escapeHtml(winner)}${reward}\n\n📊 النتائج:\n${scoreboard(game)}\n\nاكتب /start لفتح جولة جديدة.`);
+      // The winner is announced without maintaining a second points ledger.
+      texts.push(`🏁 انتهت الجولة!\n\n🏆 الفائز: ${escapeHtml(winner)}\n\n📊 النتائج:\n${scoreboard(game)}\n\nاكتب /start لفتح جولة جديدة.`);
       game.phase = "idle";
       game.hostId = null;
       game.deadline = null;
+      game.turnMessageId = null;
       return;
     }
     game.turnIndex = nextIndex(game, priorIndex);
     game.deadline = now + TURN_MS;
+    game.turnMessageId = null;
     texts.push(this.turnMessage(game));
   }
 
@@ -316,7 +253,7 @@ export class WordGame {
     const old = game.turnIndex;
     const p = game.players[old];
     p.lives -= 1;
-    texts.push(`انتهى وقت ${escapeHtml(p.name)}. الفرص: ${lifeIcons(p.lives)} (${p.lives}/${MAX_LIVES})${p.lives === 0 ? " — خرج من الجولة." : ""}`);
+    texts.push(`انتهى وقت ${escapeHtml(p.name)}\n\n${lifeIcons(p.lives)}`);
     this.finishOrAdvance(game, old, texts, now);
   }
 
@@ -341,113 +278,39 @@ export class WordGame {
       if (game.phase === "idle" || game.deadline == null) return;
       const now = Date.now();
       if (now < game.deadline) {
-        await this.ctx.storage.setAlarm(game.deadline);
+        if (game.phase === "playing" && game.turnMessageId != null) {
+          const left = Math.ceil((game.deadline - now) / 1000);
+          const milestone = left <= 5 ? 5 : left <= 10 ? 10 : null;
+          if (milestone !== null) {
+            await this.tryTelegram("editMessageText", {
+              chat_id: game.chatId, message_id: game.turnMessageId,
+              text: this.turnMessage(game, milestone), parse_mode: "HTML",
+            });
+          }
+        }
+        await this.scheduleAlarm(game);
         return;
       }
-
       const texts = [];
       let closedMessage;
       if (game.phase === "lobby") closedMessage = this.expireLobby(game, texts, now);
       else this.expireTurn(game, texts, now);
       await this.save(game);
       await this.closeLobby(game.chatId, closedMessage);
-      await this.notify(game.chatId, texts);
+      await this.notify(game.chatId, texts, game);
     });
   }
 
   async fetch(request) {
-    const { pathname: path, searchParams } = new URL(request.url);
-    if (request.method === "GET" && ["/api/scores", "/api/rewards"].includes(path)) {
-      const data = path === "/api/scores"
-        ? ((await this.ctx.storage.get("scores")) || {})
-        : ((await this.ctx.storage.get("rewardEvents")) || []);
-      return Response.json({
-        version: 1,
-        source: "EndToStartBot",
-        type: path === "/api/scores" ? "score_snapshot" : "reward_events",
-        data: path === "/api/scores" ? Object.values(data) : data,
-      }, { headers: { "Cache-Control": "no-store" } });
-    }
+    const { pathname } = new URL(request.url);
+    if (pathname !== "/update" || request.method !== "POST") return new Response("Not found", { status: 404 });
     try {
-      if (path === "/points-admin" && request.method === "POST") {
-        const update = await request.json();
-        return await this.runExclusive(() => pointsAdminMenu(this.env, this.ctx.storage, update));
-      }
-      if (path === "/score-adjustment" && request.method === "POST") {
-        const change = await request.json();
-        return Response.json(await this.runExclusive(() => adjustScore(this.ctx.storage, change)));
-      }
-      if (path === "/score-players" && request.method === "GET") {
-        const scores = (await this.ctx.storage.get("scores")) || {};
-        const players = Object.entries(scores)
-          .map(([id, score]) => ({
-            id: Number(id),
-            name: cleanStoredName(score.name || `لاعب ${id}`),
-            points: score.points,
-            wins: score.wins,
-          }))
-          .filter(player => Number.isSafeInteger(player.id) && player.id > 0)
-          .sort((a, b) => b.points - a.points || b.wins - a.wins || a.id - b.id);
-        return Response.json(players.map(({ id, name }) => ({ id, name })));
-      }
-      if (path === "/score-groups") {
-        if (request.method === "GET") {
-          const groups = await this.ctx.storage.list({ prefix: "scoreGroup:" });
-          const items = [...groups.values()];
-          if (!searchParams.has("include_selection")) return Response.json(items);
-          const selectedId = await this.ctx.storage.get("selectedScoreGroup");
-          return Response.json({ groups: items, selectedId });
-        }
-        if (request.method === "PUT") {
-          const { id, title, rememberActivity, select } = await request.json();
-          if (!Number.isSafeInteger(id) || id >= 0) return new Response(null, { status: 400 });
-          const key = `scoreGroup:${id}`;
-          const prior = await this.ctx.storage.get(key);
-          const name = typeof title === "string" ? title.trim().replace(/\s+/g, " ").slice(0, 100) : "";
-          if (rememberActivity || name || !prior) {
-            await this.ctx.storage.transaction(async txn => {
-              await txn.put(key, {
-                id, title: name || prior?.title || "",
-                ...(rememberActivity ? { lastSeenAt: Date.now() } : prior?.lastSeenAt ? { lastSeenAt: prior.lastSeenAt } : {}),
-              });
-              if (select) await txn.put("selectedScoreGroup", id);
-            });
-          }
-          return new Response(null, { status: 204 });
-        }
-      }
-      if (path === "/player-score" && request.method === "GET") {
-        const userId = Number(searchParams.get("user_id"));
-        if (!Number.isSafeInteger(userId) || userId <= 0) return new Response(null, { status: 400 });
-        const entry = (await this.ctx.storage.get("scores"))?.[userId];
-        return Response.json(entry ? { points: entry.points, wins: entry.wins } : null);
-      }
       const update = await request.json();
       return await this.runExclusive(() => this.handleUpdate(update));
     } catch (error) {
       console.error("Game update failed", telegramErrorDetails(error));
       return new Response("Temporary error", { status: 500 });
     }
-  }
-
-  async updateScoreIndex(chat, userId, select = false) {
-    const writes = [rememberLeaderboardGroup(this.env, chat)];
-    if (userId) writes.push(rememberScoreGroup(this.env, userId, chat, select));
-    const results = await Promise.allSettled(writes);
-    if (results.some(result => result.status === "rejected")) {
-      console.error("Could not update score index");
-      return false;
-    }
-    return true;
-  }
-
-  async pointsMessage(from, chat) {
-    const scores = (await this.ctx.storage.get("scores")) || {};
-    const entry = scores[String(from.id)];
-    const indexed = await this.updateScoreIndex(chat, entry && from.id, true);
-    const retry = indexed ? "" : "\nتعذّر تحديث الربط مع الخاص. أعد طلب /mypoints في المجموعة لاحقًا.";
-
-    return `رصيد ${escapeHtml(display(from))}: ${entry?.points || 0} نقطة\nمرات الفوز: ${entry?.wins || 0}${retry}`;
   }
 
   async handleUpdate(update) {
@@ -461,16 +324,6 @@ export class WordGame {
     const parsed = parseCommand(raw);
     if (parsed && !parsed.addressedHere) return new Response("OK");
     const command = parsed?.name;
-    if (SCORE_COMMANDS.has(command)) {
-      await this.notify(chat.id, [SCORE_COMMANDS_DISABLED]);
-      return new Response("OK");
-    }
-    if (callback?.data?.startsWith("resetpoints:")) {
-      await this.tryTelegram("answerCallbackQuery", {
-        callback_query_id: callback.id, text: SCORE_COMMANDS_DISABLED,
-      });
-      return new Response("OK");
-    }
     let game = await this.loadGame();
     game.chatId = chat.id;
     if (game.recentUpdates.includes(update.update_id)) {
@@ -541,7 +394,7 @@ export class WordGame {
           callbackText = "أنت مسجل من قبل.";
           editedLobby = legacyLobby;
         } else if (game.players.length >= MAX_PLAYERS) {
-          callbackText = "وصلنا للحد الأقصى (30 لاعبًا).";
+          callbackText = "وصلنا للحد الأقصى (50 لاعبًا).";
         } else {
           joinedLobby = true;
           game.players.push({ id: from.id, name: display(from), lives: MAX_LIVES });
@@ -569,16 +422,6 @@ export class WordGame {
       texts.push(game.players.length
         ? `المشاركون (${game.players.length}):\n${scoreboard(game)}`
         : "لا يوجد لاعبون مسجلون. اكتب /start.");
-    } else if (command === "points" || command === "mypoints") {
-      texts.push(await this.pointsMessage(from, chat));
-    } else if (["playerpointendtostartgame", "leaderboard", "top"].includes(command)) {
-      const scores = (await this.ctx.storage.get("scores")) || {};
-      await this.updateScoreIndex(chat);
-      const ranking = Object.values(scores).sort((a, b) => b.points - a.points || b.wins - a.wins)
-        .slice(0, 20);
-      texts.push(ranking.length
-        ? `ترتيب النقاط الإجمالي:\n${ranking.map((p, i) => `${i + 1}. ${escapeHtml(cleanStoredName(p.name))}: ${p.points} نقطة (${p.wins} فوز)`).join("\n")}`
-        : "لا يوجد رصيد نقاط بعد. اكتب /start وابدأ الجولة!");
     } else if (command === "status") {
       const left = Math.max(0, Math.ceil((game.deadline - now) / 1000));
       if (game.phase === "playing") {
@@ -598,16 +441,20 @@ export class WordGame {
       const currentPlayer = game.players[game.turnIndex];
       const turnStartedAt = Math.floor((game.deadline - TURN_MS) / 1000);
       if (currentPlayer.id === from.id && (msg.date == null || msg.date >= turnStartedAt)) {
+        if (game.turnMessageId == null || msg.reply_to_message?.message_id !== game.turnMessageId) {
+          texts.push("ردّي على رسالة دورك من البوت حتى تُحتسب الكلمة.");
+        } else {
         const word = isWord(raw);
         if (!word) texts.push("اكتب كلمة عربية واحدة من حرفين إلى 24 حرفًا، بدون أرقام أو مسافات.");
         else if (game.requiredLetter && word[0] !== game.requiredLetter) {
           texts.push(`لازم تبدأ الكلمة بحرف «<b>${escapeHtml(game.requiredLetter)}</b>». جرّب مرة أخرى قبل انتهاء الوقت.`);
         } else if (game.used.includes(word)) {
-          texts.push("هذه الكلمة استُعملت من قبل. اختر كلمة أخرى.");
+          texts.push("الكلمة مكررة، استخدم كلمة أخرى.");
         } else {
           game.used.push(word);
           game.requiredLetter = word[word.length - 1];
           this.finishOrAdvance(game, game.turnIndex, texts, now);
+        }
         }
       }
     }
@@ -621,7 +468,6 @@ export class WordGame {
       game.deadline = Date.now() + REGISTRATION_MS;
     }
     await this.save(game);
-    if (createdLobby || joinedLobby) await this.updateScoreIndex(chat, from.id);
 
     if (callback) {
       await this.tryTelegram("answerCallbackQuery", {
@@ -629,7 +475,7 @@ export class WordGame {
       });
     }
     await this.closeLobby(chat.id, closedMessage);
-    await this.notify(chat.id, texts);
+    await this.notify(chat.id, texts, game);
     if (editedLobby && game.lobbyMessageId != null) {
       await this.tryTelegram("editMessageText", {
         chat_id: chat.id, message_id: game.lobbyMessageId,

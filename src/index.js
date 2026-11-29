@@ -271,7 +271,7 @@ export class WordGame {
           created_at: new Date(now).toISOString(),
         };
       }
-      const reward = winnerPlayer ? `\n\n🎁 +${WIN_POINTS} نقاط للفائز` : "";
+      const reward = winnerPlayer ? `\n\n🎁 +${WIN_POINTS} نقاط للفائز (ستُرسل إلى بوت النقاط عند اتصال قاعدة البيانات)` : "";
       texts.push(`🏁 انتهت الجولة!\n\n🏆 الفائز: ${escapeHtml(winner)}${reward}\n\n📊 النتائج:\n${scoreboard(game)}\n\nاكتب /start لفتح جولة جديدة.`);
       game.phase = "idle";
       game.hostId = null;

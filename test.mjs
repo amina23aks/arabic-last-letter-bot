@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker, { lifeIcons, WordGame } from "./src/index.js";
+import { insertSharedWin, SHARED_GAME } from "./src/shared-win.js";
 
 const chat = { id: -987, type: "supergroup" };
 const host = { id: 10, first_name: "آمنة", username: "mefxyou" };
@@ -219,13 +220,10 @@ test("Arabic normalization, turn ownership, wrong letter and repeat handling", a
   assert.equal((await f.game()).used.length, 2);
 });
 
-test("timeouts, replay, scoring, aliases, and legacy scores survive recreation", async t => {
+test("timeouts and duplicate updates create one pending shared win without changing archived scores", async t => {
   const f = fixture(t);
-  await f.storage.put("scores", {
-    10: { user_id: 10, name: "اسم سابق (@host_account)", points: 40, wins: 4 },
-    20: { user_id: 20, name: "صنارة (@second_account)", points: 20, wins: 2 },
-    99: { user_id: 99, name: "قديم (@old_account)", points: 70, wins: 7 },
-  });
+  const archived = { 10: { user_id: 10, name: "آمنة", points: 40, wins: 4 } };
+  await f.storage.put("scores", archived);
   const [join, start] = await f.open();
   await f.callback(join);
   await f.callback(start, host);
@@ -236,46 +234,26 @@ test("timeouts, replay, scoring, aliases, and legacy scores survive recreation",
   await Promise.all([f.msg("أب", first, lateDate, 999), f.alarm()]);
   await f.msg("أب", first, lateDate, 999);
   assert.deepEqual((await f.game()).players.map(player => player.lives), [2, 3]);
-  assert.deepEqual((await f.game()).used, []);
   f.restart();
-  for (let turn = 0; turn < 4; turn++) await f.expire();
+  for (let i = 0; i < 4; i++) await f.expire();
   game = await f.game();
   assert.equal(game.phase, "idle");
-  const [loser, winner] = game.players;
-  assert.equal(loser.lives, 0);
-  assert.equal(winner.lives, 1);
-  assert.match(f.last().text, /🏁 انتهت الجولة!\n\n🏆 الفائز: .*\n\n🎁 \+10 نقاط للفائز/);
-  assert.match(f.last().text, /🕊️🕊️🕊️[\s\S]*💚🕊️🕊️/);
-  assert.doesNotMatch(f.last().text, /❤️|🤍|🖤/);
-  const [award] = await f.storage.get("rewardEvents");
-  assert.equal(award.user_id, winner.id);
-  assert.equal(award.points, 10);
-
-  // Simulate retrying the same pending award after the object has restarted.
-  await new WordGame({ storage: f.storage }, env).save({ ...game, pendingReward: award });
-  assert.equal((await f.storage.get("rewardEvents")).length, 1);
-  const scores = await f.storage.get("scores");
-  assert.equal(scores[winner.id].points, (winner.id === host.id ? 40 : 20) + 10);
-  assert.equal(scores[loser.id].points, loser.id === host.id ? 40 : 20);
-  f.restart();
-  await f.open();
-  const user = winner.id === host.id ? host : second;
-  await f.msg("/mypoints@EndToStartBot", user);
-  const points = f.last().text;
-  assert.ok(points.includes(`${scores[user.id].points} نقطة`));
-  assert.ok(points.includes(`مرات الفوز: ${scores[user.id].wins}`));
-  await f.msg("/points", user);
-  assert.equal(f.last().text, points);
-  await f.msg("/playerpointendtostartgame");
-  assert.match(f.last().text, /1\. قديم: 70 نقطة/);
-  assert.doesNotMatch(f.last().text, /@old_account/);
-  const leaderboard = f.last().text;
+  const outbox = await f.storage.list({ prefix: "sharedWin:" });
+  assert.equal(outbox.size, 1);
+  const [record] = outbox.values();
+  assert.equal(record.status, "pending");
+  assert.equal(record.award.points, 10);
+  assert.equal(record.award.username, [host, second].find(p => p.id === record.award.user_id).username);
+  assert.deepEqual(await f.storage.get("scores"), archived);
+  await new WordGame({ storage: f.storage }, env).save({ ...game, pendingReward: record.award });
+  assert.equal((await f.storage.list({ prefix: "sharedWin:" })).size, 1);
+  assert.deepEqual(await f.storage.get("scores"), archived);
+  await f.msg("/mypoints");
+  assert.match(f.last().text, /GamesScoreZZ_bot/);
   await f.msg("/leaderboard");
-  assert.equal(f.last().text, leaderboard);
-  const object = new WordGame({ storage: f.storage }, env);
-  const response = await object.fetch(new Request("https://internal/api/scores"));
-  assert.equal((await response.json()).data.find(row => row.user_id === winner.id).points, scores[winner.id].points);
+  assert.match(f.last().text, /checkpoints/);
 });
+
 
 test("webhook routes group /start, registers the host, and updates the player list", async t => {
   const f = fixture(t);
@@ -312,50 +290,7 @@ test("webhook routes group /start, registers the host, and updates the player li
   assert.deepEqual(routeNames, Array(4).fill(String(chat.id)));
 });
 
-test("private points read only the caller's current balances from indexed groups", async t => {
-  const f = fixture(t);
-  const primary = { ...chat, title: "مجموعة <أ>" };
-  const other = { id: -123, type: "group", title: "مجموعة ب" };
-  const privateMessage = (text, from = host) => f.webhook({
-    message: { chat: { id: from.id, type: "private" }, from, text },
-  });
-  const groupMessage = (chat, text, from = host) => f.webhook({ message: { chat, from, text } });
-  await privateMessage("/start");
-  assert.match(f.last().text, /أهلًا بك/);
-  await privateMessage("/help");
-  assert.match(f.last().text, /120 ثانية[\s\S]*15 ثانية[\s\S]*3 فرص[\s\S]*10 نقاط/);
 
-  const oldScores = {
-    10: { user_id: host.id, name: host.first_name, points: 40, wins: 4 },
-    20: { user_id: second.id, name: second.first_name, points: 90, wins: 9 },
-  };
-  await f.storage.put("scores", oldScores);
-  await privateMessage("/mypoints");
-  assert.match(f.last().text, /لا توجد مجموعات/);
-  await groupMessage(primary, "/mypoints@EndToStartBot");
-  assert.match(f.last().text, /40 نقطة\nمرات الفوز: 4/);
-
-  f.restart();
-  await privateMessage("/mypoints");
-  assert.equal(f.last().chat_id, host.id);
-  assert.equal(f.last().text, "📊 نقاطك\n\n👤 آمنة: 40 نقطة\n\n🏆 مرات الفوز: 4");
-  await privateMessage("/mypoints 10", second);
-  assert.match(f.last().text, /لا توجد مجموعات/);
-
-  await groupMessage(other, "/start");
-  await privateMessage("/mypoints");
-  assert.equal(f.last().text, "📊 نقاطك\n\n👤 آمنة: 40 نقطة\n\n🏆 مرات الفوز: 4");
-  const otherStorage = f.bindings.get(String(other.id)).ctx.storage;
-  await otherStorage.put("scores", { 10: { ...oldScores[10], points: 70, wins: 7 } });
-  // Joining another group does not override the explicit group selection.
-  await privateMessage("/mypoints");
-  assert.equal(f.last().text, "📊 نقاطك\n\n👤 آمنة: 40 نقطة\n\n🏆 مرات الفوز: 4");
-  await groupMessage(other, "/mypoints");
-  await privateMessage("/mypoints");
-  assert.equal(f.last().text, "📊 نقاطك\n\n👤 آمنة: 70 نقطة\n\n🏆 مرات الفوز: 7");
-  assert.doesNotMatch(f.last().text, /90 نقطة|110 نقطة/);
-  assert.deepEqual(await f.storage.get("scores"), oldScores);
-});
 
 test("a failed lobby message is logged safely and the same webhook can retry", async t => {
   const f = fixture(t);
@@ -395,11 +330,11 @@ test("registration script replaces the scoped command lists on repeated runs", a
   assert.deepEqual(requests.slice(0, 5), requests.slice(5));
   assert.equal(requests[0][0], "getMe");
   assert.deepEqual(requests[4], ["deleteMyCommands", { scope: { type: "default" } }]);
-  const group = ["start", "mypoints", "leaderboard", "help"];
+  const group = ["start", "help"];
   const expected = {
     all_group_chats: group,
     all_chat_administrators: group,
-    all_private_chats: ["start", "mypoints", "help"],
+    all_private_chats: ["start", "help"],
   };
   for (const [method, registration] of requests.slice(1, 4)) {
     assert.equal(method, "setMyCommands");
@@ -467,7 +402,7 @@ test("a new group can open and join a round without approval", async t => {
 
   for (const [update_id, text, expected] of [
     [100, "/help", /120 ثانية/],
-    [101, "/leaderboard", /لا يوجد رصيد/],
+    [101, "/leaderboard", /GamesScoreZZ_bot/],
     [102, "/game", /فُتح التسجيل/],
   ]) {
     const response = await f.webhook({ update_id, message: { chat: newChat, from: host, text } });
@@ -488,195 +423,36 @@ test("a new group can open and join a round without approval", async t => {
   assert.equal(object.ctx.storage.alarmAt, f.now() + 15_000);
 });
 
-test("retired score commands and old reset buttons leave stored scores intact", async t => {
-  const f = fixture(t, { ADMIN_USER_IDS: "101,102,103", APPROVED_GROUP_IDS: String(chat.id) });
-  const formerOwner = { id: 101, first_name: "مالك" };
-  const scores = { 10: { user_id: host.id, name: host.first_name, points: 100, wins: 3 } };
-  const pendingReset = { token: "old-confirmation", targetId: host.id, expiresAt: f.now() + 60_000 };
-  await f.storage.put("scores", scores);
-  await f.storage.put("scoreReset:101", pendingReset);
-
-  for (const from of [second, formerOwner]) {
-    for (const text of ["/addpoints 7", "/removepoints 7", "/setpoints 7", "/resetpoints"]) {
-      await f.dispatch({ message: { chat, from, text, reply_to_message: { from: host } } });
-      assert.match(f.last().text, /تعديل النقاط معطّل/);
-    }
-  }
-  await f.callback("resetpoints:old-confirmation", formerOwner);
-  assert.match(f.last("answerCallbackQuery").text, /تعديل النقاط معطّل/);
-  assert.deepEqual(await f.storage.get("scores"), scores);
-  assert.deepEqual(await f.storage.get("scoreReset:101"), pendingReset);
-});
-
-function privateAdmin(f, from = host) {
-  const chat = { id: from.id, type: "private" };
-  const messageId = 100;
-  let callbackId = 0;
-  return {
-    send: text => f.webhook({ message: { chat, from, text } }),
-    buttons: () => (f.last("editMessageText") || f.last()).reply_markup.inline_keyboard.flat(),
-    click: (data, actor = from, target = chat) => f.webhook({
-      callback_query: {
-        id: String(++callbackId), from: actor, data,
-        message: { chat: target, message_id: messageId },
-      },
-    }),
-  };
-}
-
-test("username owner authorization allows only three configured usernames in private", async t => {
+test("legacy score modification commands do not affect historical stored scores", async t => {
   const f = fixture(t);
-  for (const username of ["mefxyou", "Am23zu8", "i_lovezizi"]) {
-    const owner = { id: username === "mefxyou" ? 10 : username === "Am23zu8" ? 21 : 22, username };
-    const menu = privateAdmin(f, owner);
-    await menu.send("/managepoints");
-    assert.doesNotMatch(f.last().text, /غير متاحة/);
+  const archived = { 10: { user_id: 10, points: 99, wins: 9 } };
+  await f.storage.put("scores", archived);
+  for (const cmd of ["/addpoints 10", "/removepoints 10", "/setpoints 0", "/resetpoints", "/managepoints"]) {
+    await f.msg(cmd);
   }
-  for (const username of ["other_user", "mefxyou_fake", undefined]) {
-    const person = { id: 98, username };
-    const menu = privateAdmin(f, person);
-    await menu.send("/managepoints");
-    assert.match(f.last().text, /غير متاحة/);
-    await menu.click("mp:fake:apply");
-    assert.match(f.last("answerCallbackQuery").text, /غير متاحة/);
+  assert.deepEqual(await f.storage.get("scores"), archived);
+  await f.webhook({ message: { chat: { type: "private", id: host.id }, from: host, text: "/mypoints" } });
+  assert.match(f.last().text, /GamesScoreZZ_bot/);
+});
+test("shared win INSERT uses the friend's exact five columns without RETURNING", async () => {
+  const calls = [];
+  class FakeClient {
+    constructor(config) { calls.push(["new", config.connectionString]); }
+    async connect() { calls.push(["connect"]); }
+    async query(sql, values) { calls.push(["query", sql, values]); }
+    async end() { calls.push(["end"]); }
   }
-  const forgedGroup = privateAdmin(f, { id: 10, username: "mefxyou" });
-  await forgedGroup.click("mp:fake:apply", { id: 10, username: "mefxyou" }, chat);
-  assert.match(f.last("answerCallbackQuery").text, /غير متاحة/);
+  const env = { HYPERDRIVE: { connectionString: "postgres://fake-do-not-connect" } };
+  const result = await insertSharedWin(env, {
+    user_id: 123, name: "آمنة", username: "mefxyou", points: 10,
+  }, FakeClient);
+  assert.equal(result, true);
+  const sql = calls.find(call => call[0] === "query");
+  assert.match(sql[1], /^INSERT INTO wins \(user_id, name, username, game, points\) VALUES/);
+  assert.doesNotMatch(sql[1], /RETURNING|DELETE|UPDATE|SELECT/);
+  assert.deepEqual(sql[2], [123, "آمنة", "mefxyou", SHARED_GAME, 10]);
+  assert.equal(await insertSharedWin({}, { user_id: 123, name: "آمنة" }, FakeClient), false);
+  assert.equal(calls.filter(c => c[0] === "end").length, 1);
 });
 
-test("private management reads stored players and atomically applies individual changes", async t => {
-  const f = fixture(t, { POINTS_OWNER_IDS: "10,20,30" });
-  const outsider = { id: 99, username: "other_user" };
-  const existing = {
-    20: { user_id: 20, name: "لاعب قديم (@old_name)", points: 20, wins: 2 },
-    99: { user_id: 99, name: "لاعب آخر", points: 50, wins: 5 },
-  };
-  await f.storage.put("scores", existing);
-  await privateAdmin(f, outsider).send("/managepoints");
-  assert.match(f.last().text, /غير متاحة/);
-  assert.equal(f.last().reply_markup, undefined);
-  await f.msg("/managepoints");
-  assert.equal(f.last().chat_id, outsider.id);
 
-  // A historical group becomes selectable even if the owner has never played there.
-  await f.msg("/leaderboard");
-  const menu = privateAdmin(f);
-  await menu.send("/managepoints");
-  const groupButton = f.last().reply_markup.inline_keyboard[0][0].callback_data;
-  await menu.click(groupButton, outsider);
-  assert.match(f.last("answerCallbackQuery").text, /غير متاحة/);
-  await menu.click(groupButton, host, chat);
-  assert.match(f.last("answerCallbackQuery").text, /غير متاحة/);
-  await menu.click(groupButton);
-
-  const choosePlayer = async () => {
-    const btn = menu.buttons().find(button => button.text.endsWith("(20)"));
-    assert.ok(btn);
-    assert.doesNotMatch(btn.text, /@old_name/);
-    assert.ok(Buffer.byteLength(btn.callback_data) <= 64);
-    await menu.click(btn.callback_data);
-  };
-  const press = label => menu.click(menu.buttons().find(button => button.text === label).callback_data);
-  await choosePlayer();
-  assert.match(f.last("editMessageText").text, /20 نقطة، مرات الفوز: 2/);
-  await press("تصفير النقاط مع إبقاء مرات الفوز");
-  const confirm = menu.buttons().find(button => button.text === "تأكيد").callback_data;
-  await menu.click(confirm, second, { id: second.id, type: "private" });
-  // Non-owner callbacks are blocked before checking the menu token or expiry.
-  assert.match(f.last("answerCallbackQuery").text, /غير متاحة/);
-  assert.deepEqual(await f.storage.get("scores"), existing);
-
-  // A Telegram failure after the commit leaves the same confirmation retryable.
-  const log = t.mock.method(console, "error", () => {});
-  f.failTelegram(method => Response.json(
-    method === "editMessageText" ? { ok: false, error_code: 503 } : { ok: true, result: true },
-    { status: method === "editMessageText" ? 503 : 200 },
-  ));
-  assert.equal((await menu.click(confirm)).status, 500);
-  assert.equal(log.mock.callCount(), 1);
-  f.failTelegram(null);
-  f.restart();
-  const retryResponses = await Promise.all([menu.click(confirm), menu.click(confirm)]);
-  assert.ok(retryResponses.every(response => response.status === 200));
-  assert.deepEqual((await f.storage.get("scores"))[20], { ...existing[20], points: 0 });
-  const firstAudit = [...(await f.storage.list({ prefix: "pointsAdminAudit:" })).values()];
-  assert.equal(firstAudit.length, 1);
-  assert.deepEqual(firstAudit[0].before, { points: 20, wins: 2 });
-  assert.deepEqual(firstAudit[0].after, { points: 0, wins: 2 });
-  assert.equal(firstAudit[0].actor, host.id);
-  assert.equal(firstAudit[0].groupId, chat.id);
-
-  async function reopen() {
-    await menu.send("/managepoints");
-    await menu.click(f.last().reply_markup.inline_keyboard[0][0].callback_data);
-    await choosePlayer();
-  }
-  await reopen();
-  await press("إضافة نقاط");
-  await menu.send("17");
-  const addConfirmation = menu.buttons().find(button => button.text === "تأكيد").callback_data;
-  await Promise.all([menu.click(addConfirmation), menu.click(addConfirmation)]);
-  assert.equal((await f.storage.get("scores"))[20].points, 17);
-  await reopen();
-  assert.match(f.last("editMessageText").text, /17 نقطة، مرات الفوز: 2/);
-  await press("خصم نقاط");
-  await press("5");
-  await press("تأكيد");
-  await reopen();
-  assert.match(f.last("editMessageText").text, /12 نقطة، مرات الفوز: 2/);
-  await press("تصفير النقاط ومرات الفوز");
-  const expired = menu.buttons().find(button => button.text === "تأكيد").callback_data;
-  f.at(f.now() + 300_000);
-  await menu.click(expired);
-  assert.equal((await f.storage.get("scores"))[20].wins, 2);
-
-  await reopen();
-  await press("تصفير النقاط ومرات الفوز");
-  const current = await f.storage.get("scores");
-  current[20].points += 10;
-  current[20].wins += 1;
-  await f.storage.put("scores", current);
-  await press("تأكيد");
-  assert.match(f.last("editMessageText").text, /تغيّر رصيد اللاعب/);
-  assert.deepEqual(await f.storage.get("scores"), current);
-
-  await reopen();
-  await press("تصفير النقاط ومرات الفوز");
-  await press("تأكيد");
-  const adjusted = await f.storage.get("scores");
-  assert.deepEqual(adjusted[20], { ...existing[20], points: 0, wins: 0 });
-  assert.deepEqual(adjusted[99], existing[99]);
-  assert.equal((await f.storage.list({ prefix: "pointsAdminAudit:" })).size, 4);
-
-  await f.msg("/leaderboard");
-  assert.match(f.last().text, /لاعب قديم: 0 نقطة \(0 فوز\)/);
-  await f.msg("/mypoints", second);
-  assert.match(f.last().text, /0 نقطة\nمرات الفوز: 0/);
-  await privateAdmin(f, second).send("/mypoints");
-  assert.match(f.last().text, /0 نقطة[\s\S]*مرات الفوز: 0/);
-  assert.doesNotMatch(f.last().text, /50 نقطة/);
-});
-
-test("a stale private group link does not fabricate a zero", async t => {
-  const f = fixture(t);
-  await f.bindings.get(`player:${host.id}`).ctx.storage.put(`scoreGroup:${chat.id}`, { id: chat.id });
-  await privateAdmin(f).send("/mypoints");
-  assert.match(f.last().text, /لا توجد مجموعات/);
-  assert.doesNotMatch(f.last().text, /0 نقطة/);
-});
-
-test("private points report a failed group read while displaying available balances", async t => {
-  const f = fixture(t);
-  const playerStorage = f.bindings.get(`player:${host.id}`).ctx.storage;
-  await playerStorage.put(`scoreGroup:${chat.id}`, { id: chat.id, title: "مجموعة محفوظة" });
-  await playerStorage.put("scoreGroup:-999", { id: -999, title: "مجموعة متعذرة" });
-  await f.storage.put("scores", { 10: { points: 20, wins: 2 } });
-  const get = f.bindings.get;
-  t.mock.method(f.bindings, "get", id => id === "-999"
-    ? { fetch: async () => new Response(null, { status: 503 }) }
-    : get(id));
-  await privateAdmin(f).send("/mypoints");
-  assert.match(f.last().text, /تعذّر قراءة رصيدك الآن/);
-  assert.doesNotMatch(f.last().text, /مجموعة متعذرة|مجموعة محفوظة|0 نقطة/);
-});

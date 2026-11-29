@@ -1,77 +1,46 @@
-# 🔗 التحضير لربط النقاط مع بوت صديقك (لاحقًا)
+# Shared GamesScoreZZ_bot PostgreSQL integration
 
-## الوضع الحالي
+Only @EndToStartBot's Cloudflare Worker was changed. The uploaded friend bot (Python, running on Railway) has **not** been edited, and no external database connection has been attempted.
 
-- لكل لاعب رصيد **محلي** داخل EndToStartBot: يحصل الفائز وحده على **10 نقاط** في نهاية كل جولة.
-- الرصيد يبقى بعد كل جولة ويظهر عبر `/mypoints` (أو `/points`) و`/playerpointendtostartgame` (أو `/leaderboard`).
-- لا يوجد ربط فعلي الآن مع بوت صديقك، ولن تغيّر هذه النسخة رصيد البوت الآخر.
+## Exact compatibility with uploaded `score-bott.zip`
 
-## المعلومات التي يحتاجها صديقك
+The friend's `scores.py` defines the `wins` table with columns `user_id`, `name`, `username`, `game`, `points`, and other columns with defaults. A game winner is recorded using:
 
-1. كلا البوتين يستعملان **Telegram numeric user_id** للاعب نفسه؛ لا تعتمدوا على @username أو الاسم الظاهر.
-2. هذه اللعبة تحفظ حدثًا واحدًا لكل فوز: `event_id` ثابت، `source=EndToStartBot`، `chat_id`، `round_id`، `user_id`، `points=10`، `created_at`.
-3. بوت صاحبك أو خدمته الخلفية يمكنه مستقبلاً قراءة الأحداث عبر **HTTPS API** محمي بمفتاح سري.
-4. بوت صاحبك لازم يحفظ `event_id` في قاعدة بياناته، ويرفض أي حدث سبق استيراده؛ وإلا ممكن يحسب +10 مرتين عند إعادة المحاولة.
-5. لازم تتفقوا هل ستُحتسب الجوائز القديمة قبل تاريخ الربط، أم تبدأ من تاريخ الربط فقط.
-6. **ممنوع** إرسال BOT_TOKEN لصاحبك؛ يكفي مفتاح `SCORE_API_KEY` مخصص وقابل للتغيير.
-
-تظهر تعديلات الرصيد اليدوية في لقطة `/api/scores`. تُحفظ سجلاتها في تخزين المجموعة،
-بينما يظل `/api/rewards` سجلًا لأحداث الفوز فقط. عند تصميم المزامنة، اتفقوا على طريقة
-التعامل مع تعديلات الرصيد اليدوية إذا كانت الخدمة الأخرى تستورد أحداث الفوز فقط.
-
-## تفعيل التصدير لاحقًا فقط
-
-من داخل مجلد المشروع، نفّذ:
-
-```bash
-npx wrangler secret put SCORE_API_KEY
+```sql
+INSERT INTO wins (user_id, name, username, game, points)
+VALUES ($1, $2, $3, $4, $5)
 ```
 
-أدخل مفتاحًا عشوائيًا طويلًا؛ لا تضعه في روابط عامة أو رسائل مجموعة. من جهاز/خادم صاحبك فقط يطلب:
+Cloudflare uses Node.js `pg` parameter markers `$1`–`$5`, **not** Python `%s` placeholders. Do not add `RETURNING`. The five values are:
 
-```http
-GET https://YOUR-WORKER.workers.dev/api/rewards?chat_id=YOUR_GROUP_CHAT_ID
-Authorization: Bearer YOUR_SCORE_API_KEY
-```
+- `user_id`: Telegram numeric user ID
+- `name`: Telegram display name at the time of winning
+- `username`: username without @, or null
+- `game`: **`آخر حرف`**, not `الرقم الخفي`
+- `points`: **10**
 
-أو لقطة من جميع الأرصدة المحلية:
+## Manual setup
 
-```http
-GET https://YOUR-WORKER.workers.dev/api/scores?chat_id=YOUR_GROUP_CHAT_ID
-Authorization: Bearer YOUR_SCORE_API_KEY
-```
+1. **Rotate the exposed Railway database password before reusing the account.** Create a new insert-only PostgreSQL role or equivalent credential authorized for INSERT on wins, and necessary sequence permissions if the table uses SERIAL. Keep credentials exclusively in Railway/Cloudflare configuration; do not commit them.
+2. Create a Cloudflare Hyperdrive configuration targeting the existing PostgreSQL database using the rotated credential. No Railway app is required for your game bot.
+3. Bind it to the **production** Cloudflare Worker as `HYPERDRIVE`. If deployment uses Wrangler, add this block to wrangler.toml using the actual generated ID:
 
-`/api/rewards` يرد بصيغة JSON قريبة من:
+   ```toml
+   [[hyperdrive]]
+   binding = "HYPERDRIVE"
+   id = "YOUR_REAL_CONFIG_ID"
+   ```
 
-```json
-{
-  "version": 1,
-  "source": "EndToStartBot",
-  "type": "reward_events",
-  "data": [
-    {
-      "event_id": "-100123456:round-uuid",
-      "source": "EndToStartBot",
-      "chat_id": -100123456,
-      "round_id": "round-uuid",
-      "user_id": 12345678,
-      "name": "أمينة",
-      "points": 10,
-      "created_at": "2026-11-18T12:00:00.000Z"
-    }
-  ]
-}
-```
+4. Keep production Worker name, Telegram webhook, `BOT_TOKEN`, `WEBHOOK_SECRET`, and Durable Object `GAMES` unchanged. Confirm which Worker is live; current wrangler.toml uses `arabic-last-letter-game` while old Telegram screenshots pointed to `arabic-last-letter-bot`.
+5. Install dependencies and run `npm test` and `npm run check` before merge and deployment.
+6. Test **one real game winner**, then confirm in the friend's bot /checkpoints → total leaderboard that 10 new points appeared once. Never manually fake a win against the production database as a connection test.
 
-**ملاحظة:** المثال يوضح شكل البيانات وليس حدثًا حقيقيًا. أحداث الفوز الأخيرة فقط محفوظة في `/api/rewards` (آخر 1000 حدث لكل مجموعة)، بينما أرصدة اللاعبين محفوظة بشكل دائم حتى حذف بيانات Cloudflare. يمكنك تشغيل مزامنة دورية من جهة بوت صاحبك عند الربط.
+## Friend's bot: optional manual category display
 
-**الحماية:** API معطل تلقائيًا إذا لم تعيّن `SCORE_API_KEY`. إذا شاركت المفتاح مستقبلًا، لا تشارك معه Token تيليغرام، وتستطيع تبديل مفتاح API.
+The uploaded friend's `bot.py` `GAMES` list does not include "آخر حرف". To display a separate **لوحة آخر حرف** button, only the friend's bot owner should add `("آخر حرف", "🔤")` to GAMES when they wish. Without it, the score can still be included in the total leaderboard. This change is **not part of this PR**.
 
-## ما يجب التفاهم عليه مع صديقك
+## Safety limitations
 
-- هل عنده API يقبل مكافآت +10، أو هو من يسحب أحداث EndToStartBot؟
-- هل جدول النقاط عنده يعتمد على `user_id`؟
-- كيف يمنع تكرار `event_id`؟
-- هل الرصيد العالمي عنده يجمع نتائج كل الألعاب، أم تفصل النقاط حسب اللعبة؟
+Cloudflare game state and alarms remain on Durable Objects; the old local scores are retained but never updated. New wins are queued as `sharedWin:<chatId>:<roundId>`. No old scores are migrated. An unconfigured `HYPERDRIVE` causes events to remain pending and be rescheduled. A failed/uncertain database operation is marked `needs_review`, not automatically retried, because the friend's existing wins table has no shared unique game-event field. The gap between a successful SQL INSERT and marking the event delivered cannot be made exactly-once without a database-side idempotency mechanism. Do not replay flagged wins until a trusted operator has reviewed the corresponding database entries.
 
-⚠️ لا يكفي أن يقوم البوتان بكتابة رسائل في المجموعة حتى يتم مزامنة الرصيد بشكل آمن؛ الأفضل التواصل بين خادمي البوتات عبر API.
+Use a separate, limited PostgreSQL user for game bot INSERTs. The game bot has no database SELECT, UPDATE, or DELETE operations, and doesn't alter the friend's score bot or schema.

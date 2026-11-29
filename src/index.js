@@ -302,61 +302,9 @@ export class WordGame {
   }
 
   async fetch(request) {
-    const { pathname: path } = new URL(request.url);
-    if (path !== "/update" || request.method !== "POST") return new Response("Not found", { status: 404 });
+    const { pathname } = new URL(request.url);
+    if (pathname !== "/update" || request.method !== "POST") return new Response("Not found", { status: 404 });
     try {
-      const update = await request.json();
-        return await this.runExclusive(() => pointsAdminMenu(this.env, this.ctx.storage, update));
-      }
-      if (path === "/score-adjustment" && request.method === "POST") {
-        const change = await request.json();
-        return Response.json(await this.runExclusive(() => adjustScore(this.ctx.storage, change)));
-      }
-      if (path === "/score-players" && request.method === "GET") {
-        const scores = (await this.ctx.storage.get("scores")) || {};
-        const players = Object.entries(scores)
-          .map(([id, score]) => ({
-            id: Number(id),
-            name: cleanStoredName(score.name || `لاعب ${id}`),
-            points: score.points,
-            wins: score.wins,
-          }))
-          .filter(player => Number.isSafeInteger(player.id) && player.id > 0)
-          .sort((a, b) => b.points - a.points || b.wins - a.wins || a.id - b.id);
-        return Response.json(players.map(({ id, name }) => ({ id, name })));
-      }
-      if (path === "/score-groups") {
-        if (request.method === "GET") {
-          const groups = await this.ctx.storage.list({ prefix: "scoreGroup:" });
-          const items = [...groups.values()];
-          if (!searchParams.has("include_selection")) return Response.json(items);
-          const selectedId = await this.ctx.storage.get("selectedScoreGroup");
-          return Response.json({ groups: items, selectedId });
-        }
-        if (request.method === "PUT") {
-          const { id, title, rememberActivity, select } = await request.json();
-          if (!Number.isSafeInteger(id) || id >= 0) return new Response(null, { status: 400 });
-          const key = `scoreGroup:${id}`;
-          const prior = await this.ctx.storage.get(key);
-          const name = typeof title === "string" ? title.trim().replace(/\s+/g, " ").slice(0, 100) : "";
-          if (rememberActivity || name || !prior) {
-            await this.ctx.storage.transaction(async txn => {
-              await txn.put(key, {
-                id, title: name || prior?.title || "",
-                ...(rememberActivity ? { lastSeenAt: Date.now() } : prior?.lastSeenAt ? { lastSeenAt: prior.lastSeenAt } : {}),
-              });
-              if (select) await txn.put("selectedScoreGroup", id);
-            });
-          }
-          return new Response(null, { status: 204 });
-        }
-      }
-      if (path === "/player-score" && request.method === "GET") {
-        const userId = Number(searchParams.get("user_id"));
-        if (!Number.isSafeInteger(userId) || userId <= 0) return new Response(null, { status: 400 });
-        const entry = (await this.ctx.storage.get("scores"))?.[userId];
-        return Response.json(entry ? { points: entry.points, wins: entry.wins } : null);
-      }
       const update = await request.json();
       return await this.runExclusive(() => this.handleUpdate(update));
     } catch (error) {

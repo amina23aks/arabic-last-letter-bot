@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker, { lifeIcons, WordGame } from "./src/index.js";
+import { insertSharedWin, SHARED_GAME } from "./src/shared-win.js";
 
 const chat = { id: -987, type: "supergroup" };
 const host = { id: 10, first_name: "آمنة", username: "mefxyou" };
@@ -252,4 +253,53 @@ test("registered menus contain only group start/cancelgame/help and private star
   assert.deepEqual(requests[1][1].commands.map(x=>x.command), ["start","cancelgame","help"]);
   assert.deepEqual(requests[2][1].commands.map(x=>x.command), ["start","cancelgame","help"]);
   assert.deepEqual(requests[3][1].commands.map(x=>x.command), ["start","help"]);
+});
+
+test("winner is queued once for shared scores without restoring local points", async t => {
+  const f = fixture(t);
+  const archived = { 10: { user_id: 10, name: "آمنة", points: 40, wins: 4 } };
+  await f.storage.put("scores", archived);
+  const [join, start] = await f.open();
+  await f.callback(join);
+  await f.callback(start, host);
+  for (let i = 0; i < 5; i++) {
+    const game = await f.game();
+    if (game.phase === "idle") break;
+    f.at(game.deadline);
+    await f.alarm();
+  }
+  const done = await f.game();
+  assert.equal(done.phase, "idle");
+  const outbox = await f.storage.list({ prefix: "sharedWin:" });
+  assert.equal(outbox.size, 1);
+  const event = [...outbox.values()][0];
+  assert.equal(event.status, "pending");
+  assert.equal(event.award.points, 10);
+  assert.ok(["mefxyou", "second_account"].includes(event.award.username));
+  assert.deepEqual(await f.storage.get("scores"), archived);
+  await new WordGame({ storage: f.storage }, env).save({ ...done, pendingWin: event.award });
+  assert.equal((await f.storage.list({ prefix: "sharedWin:" })).size, 1);
+  assert.deepEqual(await f.storage.get("scores"), archived);
+  assert.ok(f.storage.alarmAt > f.now());
+});
+
+test("shared points use insert-only SQL with the correct separate game label", async () => {
+  const calls = [];
+  class TestClient {
+    constructor(options) { calls.push(["new", options.connectionString]); }
+    async connect() { calls.push(["connect"]); }
+    async query(sql, params) { calls.push(["query", sql, params]); }
+    async end() { calls.push(["end"]); }
+  }
+  assert.equal(SHARED_GAME, "آخر حرف");
+  const env = { HYPERDRIVE: { connectionString: "postgresql://fake-test-connection" } };
+  assert.equal(await insertSharedWin(env, {
+    user_id: 10, name: "آمنة", username: "mefxyou",
+  }, TestClient), true);
+  const query = calls.find(entry => entry[0] === "query");
+  assert.match(query[1], /^INSERT INTO wins \(user_id, name, username, game, points\) VALUES/);
+  assert.doesNotMatch(query[1], /RETURNING|DELETE|UPDATE|SELECT/);
+  assert.deepEqual(query[2], [10, "آمنة", "mefxyou", "آخر حرف", 10]);
+  assert.equal(calls.filter(entry => entry[0] === "end").length, 1);
+  assert.equal(await insertSharedWin({}, { user_id: 10, name: "آمنة" }, TestClient), false);
 });

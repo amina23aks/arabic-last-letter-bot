@@ -1,6 +1,7 @@
 name = "arabic-last-letter-game"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
 [durable_objects]
@@ -11,3 +12,8 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WordGame"]
+
+# When configured in Cloudflare, add the REAL Hyperdrive ID:
+# [[hyperdrive]]
+# binding = "HYPERDRIVE"
+# id = "YOUR_REAL_HYPERDRIVE_ID"

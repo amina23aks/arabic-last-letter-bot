@@ -13,7 +13,6 @@ bindings = [
 tag = "v1"
 new_sqlite_classes = ["WordGame"]
 
-# When configured in Cloudflare, add the REAL Hyperdrive ID:
-# [[hyperdrive]]
-# binding = "HYPERDRIVE"
-# id = "YOUR_REAL_HYPERDRIVE_ID"
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "d75975141acc4476a4a2a61199904802"

@@ -29,7 +29,7 @@ if (!token || !/^\d+:[A-Za-z0-9_-]+$/.test(token)) {
     for (const entry of [{ scope: { type: "default" } }, ...obsolete]) {
       if (await telegram(token, "deleteMyCommands", entry) !== true) throw new Error("Cleanup was rejected");
     }
-    console.log("Registered @EndToStartBot menus: 4 group commands (including administrators) and 3 private commands.");
+    console.log("Registered @EndToStartBot menus: 3 group commands (including administrators) and 2 private commands.");
   } catch {
     console.error("Registration failed. Check the bot token, obsolete command scopes, and Telegram connectivity.");
     process.exitCode = 1;

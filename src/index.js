@@ -1,4 +1,5 @@
 import { help, parseCommand, welcome } from "./commands.js";
+import { insertSharedWin } from "./shared-win.js";
 import { telegram, telegramErrorDetails } from "./telegram.js";
 
 const REGISTRATION_MS = 120_000;
@@ -6,6 +7,8 @@ const TURN_MS = 15_000;
 const MAX_LIVES = 3;
 const MAX_PLAYERS = 50;
 const MAX_WORD_LENGTH = 24;
+const WIN_POINTS = 10;
+const OUTBOX_RETRY_MS = 5 * 60_000;
 const escapeHtml = text => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 const newGame = () => ({
@@ -19,6 +22,7 @@ const newGame = () => ({
   recentUpdates: [],
   roundId: null,
   turnMessageId: null,
+  pendingWin: null,
 });
 
 function display(user) {
@@ -166,21 +170,55 @@ export class WordGame {
   // Only persist game state and alarms. Historical scores/reward events remain
   // in the same Durable Object, unmodified, for a future opt-in integration.
   async save(game) {
-    await this.ctx.storage.put("game", game);
+    // The win outbox is co-committed with the game transition, so a finished
+    // round cannot lose its winner when Cloudflare restarts mid-request.
+    const award = game.pendingWin;
+    await this.ctx.storage.transaction(async txn => {
+      if (award) {
+        const key = `sharedWin:${award.event_id}`;
+        if (!await txn.get(key)) await txn.put(key, { status: "pending", award });
+      }
+      await txn.put("game", { ...game, pendingWin: null });
+    });
+    game.pendingWin = null;
     await this.scheduleAlarm(game);
   }
 
   // Alarm-driven 10s and 5s updates, then the original 15-second timeout.
   async scheduleAlarm(game) {
-    if (game.phase === "idle" || game.deadline == null) {
-      await this.ctx.storage.deleteAlarm();
-      return;
-    }
     const now = Date.now();
-    const times = game.phase === "playing"
-      ? [game.deadline - 10_000, game.deadline - 5_000, game.deadline]
-      : [game.deadline];
-    await this.ctx.storage.setAlarm(times.find(time => time > now) ?? game.deadline);
+    const times = game.phase !== "idle" && game.deadline != null
+      ? (game.phase === "playing"
+          ? [game.deadline - 10_000, game.deadline - 5_000, game.deadline]
+          : [game.deadline])
+      : [];
+    const nextGameAlarm = times.find(time => time > now) ?? (times.length ? game.deadline : undefined);
+    const events = await this.ctx.storage.list({ prefix: "sharedWin:" });
+    const hasPending = [...events.values()].some(item => item.status === "pending");
+    const candidates = [
+      ...(nextGameAlarm != null ? [nextGameAlarm] : []),
+      ...(hasPending ? [now + OUTBOX_RETRY_MS] : []),
+    ];
+    if (candidates.length) await this.ctx.storage.setAlarm(Math.min(...candidates));
+    else await this.ctx.storage.deleteAlarm();
+  }
+
+  // Each completed round has a single event record. We never auto-retry an
+  // uncertain INSERT because the friend's wins table has no event-id column.
+  async deliverWins() {
+    if (!this.env.HYPERDRIVE?.connectionString) return;
+    const events = await this.ctx.storage.list({ prefix: "sharedWin:" });
+    for (const [key, record] of events) {
+      if (record.status !== "pending") continue;
+      await this.ctx.storage.put(key, { ...record, status: "attempting" });
+      try {
+        await insertSharedWin(this.env, record.award);
+        await this.ctx.storage.put(key, { ...record, status: "delivered", deliveredAt: Date.now() });
+      } catch {
+        await this.ctx.storage.put(key, { ...record, status: "needs_review", failedAt: Date.now() });
+        console.error("Shared win delivery needs reconciliation", { event_id: record.award.event_id });
+      }
+    }
   }
 
   // Save the Telegram message ID for this turn. Words count ONLY if sent
@@ -235,7 +273,17 @@ export class WordGame {
     if (alive.length <= 1) {
       const winnerPlayer = alive.length === 1 ? game.players[alive[0]] : null;
       const winner = winnerPlayer?.name ?? "لا أحد";
-      // The winner is announced without maintaining a second points ledger.
+      // Persist an outbox event; do not recreate the old local points ledger.
+      if (winnerPlayer) {
+        game.roundId ||= crypto.randomUUID();
+        game.pendingWin = {
+          event_id: `${game.chatId}:${game.roundId}`,
+          user_id: winnerPlayer.id,
+          name: winnerPlayer.name,
+          username: winnerPlayer.username || null,
+          points: WIN_POINTS,
+        };
+      }
       texts.push(`🏁 انتهت الجولة!\n\n🏆 الفائز: ${escapeHtml(winner)}\n\n📊 النتائج:\n${scoreboard(game)}\n\nاكتب /start لفتح جولة جديدة.`);
       game.phase = "idle";
       game.hostId = null;
@@ -275,7 +323,11 @@ export class WordGame {
   alarm() {
     return this.runExclusive(async () => {
       const game = await this.loadGame();
-      if (game.phase === "idle" || game.deadline == null) return;
+      if (game.phase === "idle" || game.deadline == null) {
+        await this.deliverWins();
+        await this.scheduleAlarm(game);
+        return;
+      }
       const now = Date.now();
       if (now < game.deadline) {
         if (game.phase === "playing" && game.turnMessageId != null) {
@@ -298,6 +350,8 @@ export class WordGame {
       await this.save(game);
       await this.closeLobby(game.chatId, closedMessage);
       await this.notify(game.chatId, texts, game);
+      await this.deliverWins();
+      await this.scheduleAlarm(game);
     });
   }
 
@@ -365,7 +419,7 @@ export class WordGame {
       game.deadline = now + REGISTRATION_MS;
     }
     const player = game.players.find((entry) => entry.id === from.id);
-    if (player && game.phase !== "idle") player.name = display(from);
+    if (player && game.phase !== "idle") { player.name = display(from); player.username = from.username || null; }
 
     if (game.phase === "lobby" && now >= game.deadline) {
       closedMessage = this.expireLobby(game, texts, now);
@@ -397,7 +451,7 @@ export class WordGame {
           callbackText = "وصلنا للحد الأقصى (50 لاعبًا).";
         } else {
           joinedLobby = true;
-          game.players.push({ id: from.id, name: display(from), lives: MAX_LIVES });
+          game.players.push({ id: from.id, name: display(from), username: from.username || null, lives: MAX_LIVES });
           callbackText = "تم تسجيلك.";
           editedLobby = true;
         }
@@ -414,7 +468,7 @@ export class WordGame {
           phase: "lobby",
           roundId: crypto.randomUUID(),
           hostId: from.id,
-          players: [{ id: from.id, name: display(from), lives: MAX_LIVES }],
+          players: [{ id: from.id, name: display(from), username: from.username || null, lives: MAX_LIVES }],
         };
         createdLobby = true;
       }
@@ -476,6 +530,8 @@ export class WordGame {
     }
     await this.closeLobby(chat.id, closedMessage);
     await this.notify(chat.id, texts, game);
+    await this.deliverWins();
+    await this.scheduleAlarm(game);
     if (editedLobby && game.lobbyMessageId != null) {
       await this.tryTelegram("editMessageText", {
         chat_id: chat.id, message_id: game.lobbyMessageId,

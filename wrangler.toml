@@ -1,6 +1,7 @@
 name = "arabic-last-letter-game"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
 [durable_objects]
@@ -11,3 +12,8 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WordGame"]
+
+# After creating Hyperdrive in Cloudflare, add its binding in Production:
+# [[hyperdrive]]
+# binding = "HYPERDRIVE"
+# id = "YOUR_NEW_HYPERDRIVE_CONFIGURATION_ID"
